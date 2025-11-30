@@ -1,0 +1,603 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<title>Audio to freqs list converter</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<style>
+  body{font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial;line-height:1.4;margin:18px}
+  h1{margin:.1em 0 0.2em}
+  .row{display:flex;gap:8px;align-items:center;margin:8px 0}
+  input[type="number"]{width:90px}
+  input[type="file"]{display:none}
+  button{padding:8px 12px;border-radius:6px;border:1px solid #ccc;background:#f6f6f6;cursor:pointer}
+  button:disabled{opacity:.5;cursor:default}
+  #progress{width:100%;height:18px;background:#eee;border-radius:9px;overflow:hidden;margin-top:8px}
+  #bar{height:100%;width:0;background:linear-gradient(90deg,#4caf50,#2e7d32)}
+  #log{white-space:pre-wrap;background:#111;color:#dcdcdc;padding:8px;border-radius:6px;height:220px;overflow:auto;font-family:monospace;font-size:12px}
+  label{font-size:14px}
+  .small{font-size:13px;color:#444}
+</style>
+</head>
+<body>
+<h1>Audio to freqs list converter</h1>
+<p class="small">Drop audio, tune a few knobs, click <b>Process</b>. The output 'freqs.txt' will be saved to your Downloads folder and can be imported into Scratch. You can also preview/download a WAV resynthesis.</p>
+
+<div class="row">
+  <input id="file" type="file" accept="audio/*"/>
+  <button id="pick">Choose audio file</button>
+  <div id="fileName" class="small">No file selected</div>
+</div>
+
+<div class="row">
+  <label>Min freq (Hz): <input id="minFreq" type="number" value="50" /></label>
+  <label>Max freq (Hz): <input id="maxFreq" type="number" value="12800" /></label>
+  <label>PPS (frames/sec): <input id="pps" type="number" value="30" /></label>
+  <label>FFT size: <input id="fftSize" type="number" value="4096" /></label>
+</div>
+
+<div class="row">
+  <label>Freq offset (bands -128..128): <input id="offset" type="number" value="0" min="-128" max="128" /></label>
+  <label>Gamma (amplitude): <input id="gamma" type="number" value="1.0" step="0.1" /></label>
+  <label>Vertical smoothing: <input id="vsmooth" type="checkbox" /></label>
+  <label>Interpolate frames x<input id="upsample" type="number" value="1" min="1" /></label>
+</div>
+
+<div class="row">
+  <button id="process">Process → freqs.txt</button>
+  <button id="preview" disabled>Preview WAV</button>
+  <button id="downloadWav" disabled>Download WAV</button>
+  <div style="flex:1"></div>
+  <label class="small">Output lines (frames): <span id="framesCount">0</span></label>
+</div>
+
+<div id="progress"><div id="bar"></div></div>
+<div id="log"></div>
+
+<script>
+/*
+  Browser ARSS-like tool (with band offset)
+  - STFT using built-in FFT implementation below
+  - maps linear FFT bins into 128 log bins
+  - candidate offset rotates bands by integer [-128..128]
+  - encodes to symb
+  - writes 'freqs.txt' to Downloads (via blob + download)
+  - optional OfflineAudioContext synthesis (128 oscillators)
+*/
+
+// exact symb map from your Scratch project (95 chars)
+const SYMB = " !#$%&'()*+-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+const TARGET_BANDS = 128;
+
+const fileEl = document.getElementById('file');
+const pickBtn = document.getElementById('pick');
+const fileNameEl = document.getElementById('fileName');
+const processBtn = document.getElementById('process');
+const previewBtn = document.getElementById('preview');
+const downloadWavBtn = document.getElementById('downloadWav');
+const logEl = document.getElementById('log');
+const barEl = document.getElementById('bar');
+const framesCountEl = document.getElementById('framesCount');
+
+let audioBuffer = null;
+let generatedLines = [];
+let renderedWavBlob = null;
+
+pickBtn.onclick = () => fileEl.click();
+fileEl.onchange = (e) => {
+  if (e.target.files && e.target.files[0]) {
+    fileNameEl.textContent = e.target.files[0].name;
+  } else {
+    fileNameEl.textContent = 'No file selected';
+  }
+};
+
+function log(msg){
+  logEl.textContent += msg + "\n";
+  logEl.scrollTop = logEl.scrollHeight;
+}
+function setProgress(p){
+  barEl.style.width = Math.max(0, Math.min(1,p))*100 + "%";
+}
+
+// ---------------------
+// Minimal FFT (radix-2 iterative)
+// ---------------------
+function bitReverseIndices(n){
+  const rev = new Uint32Array(n);
+  const bits = Math.log2(n);
+  for(let i=0;i<n;i++){
+    let x=i, r=0;
+    for(let j=0;j<bits;j++){
+      r = (r<<1) | (x & 1);
+      x >>= 1;
+    }
+    rev[i]=r;
+  }
+  return rev;
+}
+
+function fftReIm(real, imag, inverse=false){
+  const n = real.length;
+  if ((n & (n-1)) !== 0) throw new Error("FFT size must be power of two");
+  const rev = bitReverseIndices(n);
+  // bit-reversal permutation
+  for(let i=0;i<n;i++){
+    const j = rev[i];
+    if (j > i) {
+      let tr = real[i]; real[i] = real[j]; real[j] = tr;
+      let ti = imag[i]; imag[i] = imag[j]; imag[j] = ti;
+    }
+  }
+  for(let size=2; size<=n; size<<=1){
+    const half = size>>1;
+    const theta = (inverse ? 2 : -2) * Math.PI / size;
+    const wpr = Math.cos(theta);
+    const wpi = Math.sin(theta);
+    for(let start=0; start<n; start += size){
+      let wr = 1.0, wi = 0.0;
+      for(let k=0; k<half; k++){
+        const i = start + k;
+        const j = i + half;
+        const tr = wr * real[j] - wi * imag[j];
+        const ti = wr * imag[j] + wi * real[j];
+        real[j] = real[i] - tr;
+        imag[j] = imag[i] - ti;
+        real[i] += tr;
+        imag[i] += ti;
+        // multiply wr+wi by wpr + i*wpi
+        const tmp = wr;
+        wr = wr * wpr - wi * wpi;
+        wi = tmp * wpi + wi * wpr;
+      }
+    }
+  }
+  if (inverse){
+    for(let i=0;i<n;i++){
+      real[i] /= n; imag[i] /= n;
+    }
+  }
+}
+
+// Hann window
+function hannWindow(n){
+  const w = new Float32Array(n);
+  for(let i=0;i<n;i++){
+    w[i] = 0.5 * (1 - Math.cos(2*Math.PI*i/(n-1)));
+  }
+  return w;
+}
+
+// STFT: compute magnitude & phase for each frame
+async function computeSTFT(audioBuf, fftSize, hopSize, minFreq, maxFreq, pps, gamma, vsmooth){
+  const sr = audioBuf.sampleRate;
+  const numChannels = audioBuf.numberOfChannels;
+  const mono = new Float32Array(audioBuf.length);
+  // mixdown to mono
+  for(let ch=0; ch<numChannels; ch++){
+    const chData = audioBuf.getChannelData(ch);
+    for(let i=0;i<chData.length;i++) mono[i] += chData[i] / numChannels;
+  }
+  const window = hannWindow(fftSize);
+
+  const totalFrames = Math.max(1, Math.floor((mono.length - fftSize) / hopSize) + 1);
+  const mags = [];      // array of Float32Array (fftSize/2) magnitudes
+  const phases = [];    // array of Float32Array phases
+  const re = new Float32Array(fftSize), im = new Float32Array(fftSize);
+
+  let frameIdx=0;
+  for(let offset=0; offset + fftSize <= mono.length; offset += hopSize){
+    // fill windowed buffer
+    for(let i=0;i<fftSize;i++){
+      re[i] = (mono[offset + i] || 0) * window[i];
+      im[i] = 0;
+    }
+    fftReIm(re, im, false);
+    const half = fftSize >> 1;
+    const mag = new Float32Array(half);
+    const ph = new Float32Array(half);
+    for(let k=0;k<half;k++){
+      const r = re[k], imv = im[k];
+      mag[k] = Math.hypot(r, imv);
+      ph[k]  = Math.atan2(imv, r);
+    }
+    mags.push(mag);
+    phases.push(ph);
+
+    frameIdx++;
+    if ((frameIdx & 7) === 0) setProgress(frameIdx/totalFrames*0.6); // analysis portion 60%
+    await tick();
+  }
+
+  // optional vertical smoothing: small 1D blur across frequency for each frame
+  if (vsmooth){
+    const half = fftSize>>1;
+    for(let f=0; f<mags.length; f++){
+      const src = mags[f];
+      const out = new Float32Array(half);
+      for(let i=0;i<half;i++){
+        let sum=0, cnt=0;
+        for(let k=Math.max(0,i-1); k<=Math.min(half-1,i+1); k++){
+          sum += src[k]; cnt++;
+        }
+        out[i]=sum/cnt;
+      }
+      mags[f]=out;
+    }
+  }
+
+  return {mags, phases, sampleRate: sr};
+}
+
+// small helper to yield to UI so progress updates
+function tick(){ return new Promise(resolve => setTimeout(resolve, 0)); }
+
+// map linear FFT bins to TARGET_BANDS log bins between minFreq and maxFreq
+function mapToLogBands(magsObj, fftSize, minF, maxF){
+  const {mags, phases, sampleRate} = magsObj;
+  const half = fftSize >> 1;
+  const nyq = sampleRate / 2;
+  const freqPerBin = sampleRate / fftSize;
+
+  // compute center freqs (geometric progression)
+  const bands = TARGET_BANDS;
+  const centers = new Float32Array(bands);
+  for(let i=0;i<bands;i++){
+    const t = i / (bands - 1);
+    centers[i] = minF * Math.pow(maxF/minF, t);
+  }
+  // compute boundaries (midpoints)
+  const bounds = new Float32Array(bands+1);
+  for(let i=0;i<bands-1;i++){
+    bounds[i+1] = Math.sqrt(centers[i]*centers[i+1]); // geometric midpoint
+  }
+  bounds[0] = minF/Math.sqrt(2);
+  bounds[bands] = maxF*Math.sqrt(2);
+
+  // precompute for each band which FFT bins to include
+  const bandBins = [];
+  for(let b=0;b<bands;b++){
+    const lo = Math.max(0, Math.floor(bounds[b] / freqPerBin));
+    const hi = Math.min(half-1, Math.ceil(bounds[b+1] / freqPerBin));
+    const arr = [];
+    for(let k=lo; k<=hi; k++) arr.push(k);
+    bandBins.push(arr);
+  }
+
+  // produce per-frame band magnitudes (and optionally phases via weighted average)
+  const frames = mags.length;
+  const bandMags = new Array(frames);
+  const bandPhs  = new Array(frames);
+  for(let f=0; f<frames; f++){
+    const m = mags[f], p = phases[f];
+    const bmag = new Float32Array(bands);
+    const bph  = new Float32Array(bands);
+    for(let b=0;b<bands;b++){
+      let sum=0, wsumx=0, wsumy=0;
+      const bins = bandBins[b];
+      if (bins.length === 0){ bmag[b]=0; bph[b]=0; continue; }
+      for(let idx of bins){
+        const val = m[idx];
+        sum += val;
+        // complex ph weight for average
+        wsumx += val * Math.cos(p[idx]);
+        wsumy += val * Math.sin(p[idx]);
+      }
+      bmag[b] = sum / (bins.length || 1);
+      const ang = Math.atan2(wsumy, wsumx);
+      bph[b]  = isFinite(ang) ? ang : 0;
+    }
+    bandMags[f] = bmag;
+    bandPhs[f]  = bph;
+  }
+  return {bandMags, bandPhs, centers};
+}
+
+// rotate arrays by offset (positive => shift up)
+function rotateCenters(centers, offset){
+  if (!offset) return centers;
+  const bands = centers.length;
+  const off = ((offset % bands) + bands) % bands; // 0..bands-1
+  const out = new Float32Array(bands);
+  for(let i=0;i<bands;i++){
+    out[i] = centers[(i - off + bands) % bands];
+  }
+  return out;
+}
+function rotateAmpsFrames(frames, offset){
+  if (!offset) return frames;
+  const bands = frames[0].length;
+  const off = ((offset % bands) + bands) % bands;
+  const out = [];
+  for(const frame of frames){
+    const nf = new Float32Array(bands);
+    for(let i=0;i<bands;i++){
+      nf[i] = frame[(i - off + bands) % bands];
+    }
+    out.push(nf);
+  }
+  return out;
+}
+
+// normalize band magnitudes across entire file and apply gamma (+ map to 0..1)
+function normalizeAndGamma(bandMags, gamma){
+  const frames = bandMags.length;
+  const bands = bandMags[0].length;
+  let maxv = 0;
+  for(let f=0; f<frames; f++){
+    const arr = bandMags[f];
+    for(let b=0;b<bands;b++) if (arr[b] > maxv) maxv = arr[b];
+  }
+  if (maxv <= 0) maxv = 1e-12;
+  const out = new Array(frames);
+  for(let f=0; f<frames; f++){
+    const arr = bandMags[f];
+    const o = new Float32Array(bands);
+    for(let b=0;b<bands;b++){
+      // normalize then gamma (we apply simple power gamma)
+      const v = Math.pow(arr[b] / maxv, 1.0/gamma);
+      o[b] = Math.max(0, Math.min(1, v));
+    }
+    out[f] = o;
+  }
+  return out;
+}
+
+// encode one frame of 128 amplitudes into symb string
+function encodeFrameAmps(amplitudes){
+  // amplitudes is Float32Array length TARGET_BANDS with values 0..1
+  const n = SYMB.length;
+  let out = "";
+  for(let i=0;i<TARGET_BANDS;i++){
+    const v = amplitudes[i];
+    const idx = Math.round(v*(n-1));
+    out += SYMB[idx];
+  }
+  return out;
+}
+
+// save freqs to file (download)
+function saveFreqsToDownloads(lines){
+  const blob = new Blob([lines.join("\n")], {type: "text/plain;charset=utf-8"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  const fname = "freqs.txt";
+  a.download = fname;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  log("Saved freqs.txt to Downloads via browser download (check default Downloads folder).");
+}
+
+// Render WAV via OfflineAudioContext using 128 oscillators and scheduled gain ramps
+async function renderOfflineWav(centers, ampsPerFrame, sampleRate, pps){
+  const duration = ampsPerFrame.length / pps;
+  const sr = sampleRate;
+  const offline = new OfflineAudioContext(1, Math.ceil(duration*sr), sr);
+  // create master gain
+  const master = offline.createGain();
+  master.connect(offline.destination);
+  // create oscillators + gains
+  const oscGainNodes = [];
+  for(let b=0;b<TARGET_BANDS;b++){
+    const osc = offline.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.value = centers[b];
+    const g = offline.createGain();
+    g.gain.value = 0;
+    osc.connect(g);
+    g.connect(master);
+    osc.start(0);
+    oscGainNodes.push(g);
+  }
+  // schedule gain automation for each oscillator
+  const frameDur = 1.0 / pps;
+  for(let f=0; f<ampsPerFrame.length; f++){
+    const t = f * frameDur;
+    const nextT = t + frameDur;
+    const frame = ampsPerFrame[f];
+    for(let b=0;b<TARGET_BANDS;b++){
+      const g = oscGainNodes[b].gain;
+      // convert amplitude (0..1) -> reasonable gain level (scale down)
+      const gainVal = frame[b]; // letting the oscillator sum create loudness; you may scale
+      // use linear ramp to next frame for smoothing
+      g.setValueAtTime(gainVal, t);
+      // set ramp to next value (if next exists)
+      if (f+1 < ampsPerFrame.length){
+        g.linearRampToValueAtTime(ampsPerFrame[f+1][b], nextT);
+      } else {
+        g.linearRampToValueAtTime(0, nextT);
+      }
+    }
+    if ((f & 15) === 0) setProgress(0.6 + 0.4*(f/ampsPerFrame.length)); // rendering portion 40%
+    await tick();
+  }
+
+  // render
+  log("Rendering audio offline (may take a moment)...");
+  const rendered = await offline.startRendering();
+  // encode to WAV blob
+  const wav = audioBufferToWavBlob(rendered);
+  return wav;
+}
+
+// convert AudioBuffer -> WAV blob (16-bit PCM)
+function audioBufferToWavBlob(buffer){
+  const numChannels = buffer.numberOfChannels;
+  const sampleRate = buffer.sampleRate;
+  const length = buffer.length * numChannels * 2;
+  const bufferArray = new ArrayBuffer(44 + length);
+  const view = new DataView(bufferArray);
+  /* RIFF identifier */
+  writeString(view, 0, 'RIFF');
+  /* file length */
+  view.setUint32(4, 36 + length, true);
+  /* RIFF type */
+  writeString(view, 8, 'WAVE');
+  /* format chunk identifier */
+  writeString(view, 12, 'fmt ');
+  /* format chunk length */
+  view.setUint32(16, 16, true);
+  /* sample format (raw) */
+  view.setUint16(20, 1, true);
+  /* channel count */
+  view.setUint16(22, numChannels, true);
+  /* sample rate */
+  view.setUint32(24, sampleRate, true);
+  /* byte rate (sample rate * block align) */
+  view.setUint32(28, sampleRate * numChannels * 2, true);
+  /* block align (channel count * bytes per sample) */
+  view.setUint16(32, numChannels * 2, true);
+  /* bits per sample */
+  view.setUint16(34, 16, true);
+  /* data chunk identifier */
+  writeString(view, 36, 'data');
+  /* data chunk length */
+  view.setUint32(40, length, true);
+
+  // write interleaved PCM samples
+  let offset = 44;
+  const channelData = [];
+  for(let ch=0; ch<numChannels; ch++){
+    channelData.push(buffer.getChannelData(ch));
+  }
+  for(let i=0; i<buffer.length; i++){
+    for(let ch=0; ch<numChannels; ch++){
+      let sample = channelData[ch][i];
+      sample = Math.max(-1, Math.min(1, sample));
+      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7FFF, true);
+      offset += 2;
+    }
+  }
+  return new Blob([view], {type: "audio/wav"});
+}
+function writeString(view, offset, string){
+  for(let i=0;i<string.length;i++){
+    view.setUint8(offset + i, string.charCodeAt(i));
+  }
+}
+
+// ---------- main driver ----------
+processBtn.onclick = async () => {
+  const f = fileEl.files && fileEl.files[0];
+  if (!f){
+    alert("Choose an audio file first.");
+    return;
+  }
+  resetState();
+  log("Decoding audio file...");
+  setProgress(0.02);
+  const arrayBuffer = await f.arrayBuffer();
+  const actx = new (window.AudioContext || window.webkitAudioContext)();
+  audioBuffer = await actx.decodeAudioData(arrayBuffer);
+  log(`Loaded audio: ${Math.round(audioBuffer.duration*100)/100}s, ${audioBuffer.sampleRate} Hz, ${audioBuffer.numberOfChannels} channels`);
+  // read parameters
+  const minF = Number(document.getElementById('minFreq').value) || 50;
+  const maxF = Number(document.getElementById('maxFreq').value) || 12800;
+  const pps = Number(document.getElementById('pps').value) || 300;
+  const fftSize = Number(document.getElementById('fftSize').value) || 4096;
+  const gamma = Number(document.getElementById('gamma').value) || 1.0;
+  const vsmooth = document.getElementById('vsmooth').checked;
+  const upsample = Math.max(1, Math.floor(Number(document.getElementById('upsample').value) || 1));
+  const offset = Math.max(-TARGET_BANDS, Math.min(TARGET_BANDS, Number(document.getElementById('offset').value) || 0));
+
+  log(`STFT: fftSize=${fftSize}, hop=${Math.round(audioBuffer.sampleRate/pps)} samples (~${pps} PPS), min=${minF}Hz, max=${maxF}Hz`);
+  setProgress(0.04);
+
+  // compute STFT
+  const hopSize = Math.max(1, Math.floor(audioBuffer.sampleRate / pps));
+  const stftResult = await computeSTFT(audioBuffer, fftSize, hopSize, minF, maxF, pps, gamma, vsmooth);
+  setProgress(0.6);
+
+  // map to log bands
+  log("Mapping FFT bins to log-spaced bands...");
+  let map = mapToLogBands(stftResult, fftSize, minF, maxF);
+  // normalize + gamma
+  log("Normalizing and applying gamma...");
+  let normalized = normalizeAndGamma(map.bandMags, gamma);
+
+  // optionally upsample (linear interpolation in time)
+  let amps = normalized;
+  if (upsample > 1){
+    log("Upsampling frames ×" + upsample);
+    const newFrames = [];
+    for(let i=0;i<amps.length-1;i++){
+      const a0 = amps[i], a1 = amps[i+1];
+      newFrames.push(a0);
+      for(let t=1;t<upsample;t++){
+        const alpha = t/upsample;
+        const tmp = new Float32Array(TARGET_BANDS);
+        for(let b=0;b<TARGET_BANDS;b++) tmp[b] = (1-alpha)*a0[b] + alpha*a1[b];
+        newFrames.push(tmp);
+      }
+    }
+    newFrames.push(amps[amps.length-1]);
+    amps = newFrames;
+  }
+
+  // apply offset (rotate bands) if needed
+  if (offset !== 0){
+    log(`Applying band offset: ${offset} (circular rotate)`);
+    // rotate centers and amplitude frames
+    map.centers = rotateCenters(map.centers, offset);
+    amps = rotateAmpsFrames(amps, offset);
+  }
+
+  // encode to SYMB lines
+  log("Encoding frames to Scratch format...");
+  generatedLines = amps.map(frame => encodeFrameAmps(frame));
+  framesCountEl.textContent = generatedLines.length;
+  log(`Generated ${generatedLines.length} lines (one per frame).`);
+
+  // save freqs.txt
+  saveFreqsToDownloads(generatedLines);
+  setProgress(0.62);
+
+  // prepare offline resynthesis
+  log("Preparing offline resynthesis (128 oscillators)...");
+  const wavBlob = await renderOfflineWav(map.centers, amps, stftResult.sampleRate, pps * upsample);
+  renderedWavBlob = wavBlob;
+  previewBtn.disabled = false;
+  downloadWavBtn.disabled = false;
+  setProgress(1.0);
+  log("Processing complete.");
+};
+
+// preview / download wav
+previewBtn.onclick = async () => {
+  if (!renderedWavBlob) return;
+  const url = URL.createObjectURL(renderedWavBlob);
+  const audio = new Audio(url);
+  audio.controls = true;
+  audio.play();
+  log("Previewing resynthesized audio (local playback).");
+};
+
+downloadWavBtn.onclick = () => {
+  if (!renderedWavBlob) return;
+  const url = URL.createObjectURL(renderedWavBlob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = "resynthesized.wav";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  log("Downloaded resynthesized.wav");
+};
+
+function resetState(){
+  logEl.textContent = "";
+  setProgress(0);
+  generatedLines = [];
+  renderedWavBlob = null;
+  previewBtn.disabled = true;
+  downloadWavBtn.disabled = true;
+  framesCountEl.textContent = "0";
+}
+
+</script>
+</body>
+</html>
